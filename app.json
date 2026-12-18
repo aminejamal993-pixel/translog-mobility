@@ -1,0 +1,52 @@
+{
+  "expo": {
+    "name": "TransLog",
+    "slug": "translog-mobility",
+    "scheme": "translog",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "TransLog utilise votre position pour localiser les chauffeurs à proximité et suivre votre course ou livraison en temps réel.",
+        "NSCameraUsageDescription": "TransLog utilise la caméra pour photographier les marchandises, les biens à déménager et les preuves de livraison.",
+        "NSPhotoLibraryUsageDescription": "TransLog accède à vos photos pour joindre des images de vos biens ou documents."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#0F172A",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-font",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "TransLog utilise votre position pour localiser les chauffeurs à proximité et suivre votre trajet."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "TransLog accède à vos photos pour estimer le volume de déménagement et valider la livraison.",
+          "cameraPermission": "TransLog utilise la caméra pour photographier vos biens et preuves de livraison."
+        }
+      ]
+    ]
+  }
+}
