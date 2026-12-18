@@ -46,7 +46,8 @@
           "photosPermission": "TransLog accède à vos photos pour estimer le volume de déménagement et valider la livraison.",
           "cameraPermission": "TransLog utilise la caméra pour photographier vos biens et preuves de livraison."
         }
-      ]
+      ],
+      "expo-sqlite"
     ]
   }
 }

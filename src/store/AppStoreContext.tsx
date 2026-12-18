@@ -1,5 +1,26 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  fetchAppStateFromSupabase,
+  insertBookingWithStops,
+  runSupabaseTask,
+  toCompanyInsert,
+  toComplaintInsert,
+  toDocumentInsert,
+  toDriverInsert,
+  toInvoiceInsert,
+  toMessageInsert,
+  toNotificationInsert,
+  toPaymentInsert,
+  toPromotionInsert,
+  toQuoteOfferInsert,
+  toReviewInsert,
+  toSavedAddressInsert,
+  toUserInsert,
+  toVehicleInsert,
+} from '@/lib/supabaseSync';
+import type { Database, Json } from '@/types/supabase';
 import {
   AppNotification,
   Booking,
@@ -108,10 +129,13 @@ interface CreateBookingInput extends Omit<
 
 interface AppStoreContextValue extends PersistedState {
   isHydrated: boolean;
+  isSyncing: boolean;
+  isDbConnected: boolean;
   currentUser: User | null;
   currentDriverProfile: DriverProfile | null;
   currentCompany: CompanyAccount | null;
   unreadNotificationsCount: number;
+  refreshData: () => Promise<void>;
 
   // Auth & Accounts
   loginWithEmail: (email: string) => { ok: boolean; error?: string };
@@ -195,22 +219,90 @@ function uid(prefix: string): string {
 export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<PersistedState>(DEFAULT_STATE);
   const [isHydrated, setIsHydrated] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [isDbConnected, setIsDbConnected] = useState(false);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const hydrateFromRemote = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      setIsDbConnected(false);
+      return;
+    }
+    setIsSyncing(true);
+    try {
+      const remote = await fetchAppStateFromSupabase();
+      if (!remote) {
+        setIsDbConnected(false);
+        return;
+      }
+      setIsDbConnected(true);
+      setState((prev) => {
+        const next: PersistedState = {
+          ...prev,
+          ...remote,
+          users: remote.users.length > 0 ? remote.users : prev.users,
+          vehicleTypes: remote.vehicleTypes.length > 0 ? remote.vehicleTypes : prev.vehicleTypes,
+          pricingRules: remote.pricingRules.length > 0 ? remote.pricingRules : prev.pricingRules,
+        };
+        AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
+        return next;
+      });
+    } finally {
+      setIsSyncing(false);
+    }
+  }, []);
+
+  const refreshData = useCallback(async () => {
+    await hydrateFromRemote();
+  }, [hydrateFromRemote]);
 
   useEffect(() => {
+    let active = true;
     (async () => {
       try {
         const raw = await AsyncStorage.getItem(STORAGE_KEY);
-        if (raw) {
+        if (raw && active) {
           const parsed = JSON.parse(raw) as Partial<PersistedState>;
           setState({ ...DEFAULT_STATE, ...parsed });
         }
+        await hydrateFromRemote();
       } catch {
-        // Fallback silently to default state
+        // Fallback silently to cached/default state
       } finally {
-        setIsHydrated(true);
+        if (active) setIsHydrated(true);
       }
     })();
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [hydrateFromRemote]);
+
+  // Subscribe to Supabase Realtime updates on operational tables
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    const scheduleRefresh = () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => {
+        hydrateFromRemote().catch(() => {});
+      }, 350);
+    };
+
+    const channel = supabase
+      .channel('translog-realtime-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'quote_offers' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_messages' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'notifications' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'drivers' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'payments' }, scheduleRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'complaints' }, scheduleRefresh)
+      .subscribe();
+
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      supabase?.removeChannel(channel);
+    };
+  }, [hydrateFromRemote]);
 
   const persist = useCallback((updater: (prev: PersistedState) => PersistedState) => {
     setState((prev) => {
@@ -279,8 +371,11 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   }, [currentUser, state.companies]);
 
   const unreadNotificationsCount = useMemo(
-    () => state.notifications.filter((n) => !n.read).length,
-    [state.notifications]
+    () =>
+      state.notifications.filter(
+        (n) => (!currentUser || n.userId === currentUser.id) && !n.read
+      ).length,
+    [state.notifications, currentUser]
   );
 
   const loginWithEmail = useCallback(
@@ -365,25 +460,44 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
           : null;
 
+      const welcomeNotif: AppNotification = {
+        id: uid('notif'),
+        userId: newUser.id,
+        title: 'Bienvenue sur TransLog !',
+        body: '50 points de fidélité offerts sur votre compte.',
+        type: 'promo',
+        read: false,
+        createdAt: new Date().toISOString(),
+      };
+
       persist((prev) => ({
         ...prev,
         users: [...prev.users, newUser],
         companies: newCompany ? [...prev.companies, newCompany] : prev.companies,
         drivers: newDriver ? [...prev.drivers, newDriver] : prev.drivers,
         currentUserId: newUser.id,
-        notifications: [
-          {
-            id: uid('notif'),
-            userId: newUser.id,
-            title: 'Bienvenue sur TransLog !',
-            body: '50 points de fidélité offerts sur votre compte.',
-            type: 'promo',
-            read: false,
-            createdAt: new Date().toISOString(),
-          },
-          ...prev.notifications,
-        ],
+        notifications: [welcomeNotif, ...prev.notifications],
       }));
+
+      (async () => {
+        if (newCompany) {
+          await runSupabaseTask('insertCompany', () =>
+            supabase!.from('companies').insert(toCompanyInsert(newCompany))
+          );
+        }
+        await runSupabaseTask('insertUser', () =>
+          supabase!.from('app_users').insert(toUserInsert(newUser))
+        );
+        if (newDriver) {
+          await runSupabaseTask('insertDriver', () =>
+            supabase!.from('drivers').insert(toDriverInsert(newDriver))
+          );
+        }
+        await runSupabaseTask('insertWelcomeNotification', () =>
+          supabase!.from('notifications').insert(toNotificationInsert(welcomeNotif))
+        );
+      })();
+
       return newUser;
     },
     [persist]
@@ -395,39 +509,75 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const updateCurrentUserProfile = useCallback(
     (patch: Partial<Pick<User, 'name' | 'phone' | 'email' | 'phoneVerified'>>) => {
+      const targetId = state.currentUserId;
       persist((prev) => ({
         ...prev,
         users: prev.users.map((u) => (u.id === prev.currentUserId ? { ...u, ...patch } : u)),
       }));
+      if (targetId) {
+        const dbPatch: Database['public']['Tables']['app_users']['Update'] = {};
+        if (patch.name !== undefined) dbPatch.name = patch.name;
+        if (patch.phone !== undefined) dbPatch.phone = patch.phone;
+        if (patch.email !== undefined) dbPatch.email = patch.email;
+        if (patch.phoneVerified !== undefined) dbPatch.phone_verified = patch.phoneVerified;
+        if (Object.keys(dbPatch).length > 0) {
+          runSupabaseTask('updateUserProfile', () =>
+            supabase!.from('app_users').update(dbPatch).eq('id', targetId)
+          );
+        }
+      }
     },
-    [persist]
+    [state.currentUserId, persist]
   );
 
   const toggleUserSuspension = useCallback(
     (userId: string) => {
+      const target = state.users.find((u) => u.id === userId);
       persist((prev) => ({
         ...prev,
         users: prev.users.map((u) => (u.id === userId ? { ...u, isSuspended: !u.isSuspended } : u)),
       }));
+      if (target) {
+        runSupabaseTask('toggleUserSuspension', () =>
+          supabase!
+            .from('app_users')
+            .update({ is_suspended: !target.isSuspended })
+            .eq('id', userId)
+        );
+      }
     },
-    [persist]
+    [state.users, persist]
   );
 
   const deleteCurrentUserAccount = useCallback(() => {
+    const targetId = state.currentUserId;
     persist((prev) => ({
       ...prev,
       users: prev.users.filter((u) => u.id !== prev.currentUserId),
       currentUserId: null,
     }));
-  }, [persist]);
+    if (targetId) {
+      runSupabaseTask('deleteUserAccount', () =>
+        supabase!.from('app_users').delete().eq('id', targetId)
+      );
+    }
+  }, [state.currentUserId, persist]);
 
   const createBooking = useCallback(
     (input: CreateBookingInput): Booking => {
       const now = new Date().toISOString();
       const otp = String(Math.floor(1000 + Math.random() * 9000));
-      const num = Math.floor(1004 + Math.random() * 8900);
+      let reference = `TRL-2026-${Math.floor(1004 + Math.random() * 8900)}`;
+      if (state.bookings.some((b) => b.reference === reference)) {
+        reference = `TRL-2026-${Date.now().toString().slice(-5)}`;
+      }
       const assignedDriver = !input.isQuoteRequest
         ? state.drivers.find((d) => d.isOnline && d.services.includes(input.service))
+        : undefined;
+      const assignedVehicle = assignedDriver
+        ? state.vehicles.find(
+            (v) => v.driverId === assignedDriver.id && v.service === input.service && v.isActive
+          )
         : undefined;
 
       const status: BookingStatus = input.isQuoteRequest
@@ -439,10 +589,11 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const newBooking: Booking = {
         ...input,
         id: uid('bk'),
-        reference: `TRL-2026-${num}`,
+        reference,
         status,
         driverId: assignedDriver?.id,
         driverName: assignedDriver?.name,
+        vehicleId: assignedVehicle?.id ?? input.vehicleId,
         driverCurrentCoord: assignedDriver?.location ?? input.originCoord,
         quoteOffers: [],
         proofOfDelivery: {
@@ -469,6 +620,26 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
           : null;
 
+      const bookingNotif: AppNotification = {
+        id: uid('notif'),
+        userId: input.clientId,
+        title: input.isQuoteRequest
+          ? 'Demande de devis envoyée'
+          : assignedDriver
+            ? 'Chauffeur affecté'
+            : 'Recherche de chauffeur en cours',
+        body: input.isQuoteRequest
+          ? `Votre demande ${newBooking.reference} est visible par les transporteurs.`
+          : assignedDriver
+            ? `${assignedDriver.name} a pris en charge ${newBooking.reference}.`
+            : `Commande ${newBooking.reference} créée avec succès.`,
+        type: 'booking',
+        bookingId: newBooking.id,
+        read: false,
+        createdAt: now,
+      };
+      const clientUser = state.users.find((u) => u.id === input.clientId);
+
       persist((prev) => ({
         ...prev,
         bookings: [newBooking, ...prev.bookings],
@@ -476,72 +647,90 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         users: prev.users.map((u) =>
           u.id === input.clientId ? { ...u, loyaltyPoints: u.loyaltyPoints + 25 } : u
         ),
-        notifications: [
-          {
-            id: uid('notif'),
-            userId: input.clientId,
-            title: input.isQuoteRequest
-              ? 'Demande de devis envoyée'
-              : assignedDriver
-                ? 'Chauffeur affecté'
-                : 'Recherche de chauffeur en cours',
-            body: input.isQuoteRequest
-              ? `Votre demande ${newBooking.reference} est visible par les transporteurs.`
-              : assignedDriver
-                ? `${assignedDriver.name} a pris en charge ${newBooking.reference}.`
-                : `Commande ${newBooking.reference} créée avec succès.`,
-            type: 'booking',
-            bookingId: newBooking.id,
-            read: false,
-            createdAt: now,
-          },
-          ...prev.notifications,
-        ],
+        notifications: [bookingNotif, ...prev.notifications],
       }));
+
+      (async () => {
+        await insertBookingWithStops(newBooking);
+        if (newPayment) {
+          await runSupabaseTask('insertBookingPayment', () =>
+            supabase!.from('payments').insert(toPaymentInsert(newPayment))
+          );
+        }
+        if (clientUser) {
+          await runSupabaseTask('awardBookingPoints', () =>
+            supabase!
+              .from('app_users')
+              .update({ loyalty_points: clientUser.loyaltyPoints + 25 })
+              .eq('id', clientUser.id)
+          );
+        }
+        await runSupabaseTask('insertBookingNotification', () =>
+          supabase!.from('notifications').insert(toNotificationInsert(bookingNotif))
+        );
+      })();
 
       return newBooking;
     },
-    [state.drivers, persist]
+    [state.bookings, state.drivers, state.vehicles, state.users, persist]
   );
 
   const updateBookingStatus = useCallback(
     (bookingId: string, status: BookingStatus, driverId?: string) => {
       const now = new Date().toISOString();
-      persist((prev) => {
-        const drv = driverId ? prev.drivers.find((d) => d.id === driverId) : undefined;
-        const target = prev.bookings.find((b) => b.id === bookingId);
-        return {
-          ...prev,
-          bookings: prev.bookings.map((b) => {
-            if (b.id !== bookingId) return b;
-            return {
-              ...b,
+      const drv = driverId ? state.drivers.find((d) => d.id === driverId) : undefined;
+      const target = state.bookings.find((b) => b.id === bookingId);
+      const statusNotif: AppNotification | null = target
+        ? {
+            id: uid('notif'),
+            userId: target.clientId,
+            title: `Statut mis à jour : ${target.reference}`,
+            body: `Nouvel état de votre commande : ${status.replace(/_/g, ' ')}.`,
+            type: 'booking',
+            bookingId,
+            read: false,
+            createdAt: now,
+          }
+        : null;
+
+      persist((prev) => ({
+        ...prev,
+        bookings: prev.bookings.map((b) => {
+          if (b.id !== bookingId) return b;
+          return {
+            ...b,
+            status,
+            driverId: drv ? drv.id : b.driverId,
+            driverName: drv ? drv.name : b.driverName,
+            driverCurrentCoord: drv ? drv.location : b.driverCurrentCoord ?? b.originCoord,
+            updatedAt: now,
+          };
+        }),
+        notifications: statusNotif ? [statusNotif, ...prev.notifications] : prev.notifications,
+      }));
+
+      if (target) {
+        const nextCoord = drv ? drv.location : target.driverCurrentCoord ?? target.originCoord;
+        runSupabaseTask('updateBookingStatus', () =>
+          supabase!
+            .from('bookings')
+            .update({
               status,
-              driverId: drv ? drv.id : b.driverId,
-              driverName: drv ? drv.name : b.driverName,
-              driverCurrentCoord: drv ? drv.location : b.driverCurrentCoord ?? b.originCoord,
-              updatedAt: now,
-            };
-          }),
-          notifications: target
-            ? [
-                {
-                  id: uid('notif'),
-                  userId: target.clientId,
-                  title: `Statut mis à jour : ${target.reference}`,
-                  body: `Nouvel état de votre commande : ${status.replace(/_/g, ' ')}.`,
-                  type: 'booking',
-                  bookingId,
-                  read: false,
-                  createdAt: now,
-                },
-                ...prev.notifications,
-              ]
-            : prev.notifications,
-        };
-      });
+              driver_id: drv ? drv.id : target.driverId ?? null,
+              driver_name: drv ? drv.name : target.driverName ?? null,
+              driver_current_coord: nextCoord as unknown as Json,
+              updated_at: now,
+            })
+            .eq('id', bookingId)
+        );
+      }
+      if (statusNotif) {
+        runSupabaseTask('insertStatusNotification', () =>
+          supabase!.from('notifications').insert(toNotificationInsert(statusNotif))
+        );
+      }
     },
-    [persist]
+    [state.drivers, state.bookings, persist]
   );
 
   const cancelBooking = useCallback(
@@ -560,69 +749,83 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       note: string;
     }) => {
       const now = new Date().toISOString();
-      persist((prev) => {
-        const drv = prev.drivers.find((d) => d.id === input.driverId);
-        const veh = prev.vehicles.find((v) => v.driverId === input.driverId);
-        if (!drv) return prev;
-        const offer: QuoteOffer = {
-          id: uid('qt'),
-          bookingId: input.bookingId,
-          driverId: drv.id,
-          driverName: drv.name,
-          driverRating: drv.rating,
-          vehicleLabel: veh?.brandModel ?? 'Camion Transporteur',
-          proposedPriceMad: input.proposedPriceMad,
-          estimatedArrivalMin: input.estimatedArrivalMin,
-          note: input.note,
-          status: 'propose',
-          createdAt: now,
-        };
-        return {
-          ...prev,
-          bookings: prev.bookings.map((b) =>
-            b.id === input.bookingId
-              ? { ...b, quoteOffers: [...b.quoteOffers, offer], updatedAt: now }
-              : b
-          ),
-          notifications: [
-            {
-              id: uid('notif'),
-              userId: 'u_client_1',
-              title: 'Nouveau devis reçu',
-              body: `${drv.name} propose ${input.proposedPriceMad} DH.`,
-              type: 'booking',
-              bookingId: input.bookingId,
-              read: false,
-              createdAt: now,
-            },
-            ...prev.notifications,
-          ],
-        };
-      });
+      const drv = state.drivers.find((d) => d.id === input.driverId);
+      const veh = state.vehicles.find((v) => v.driverId === input.driverId);
+      const targetBooking = state.bookings.find((b) => b.id === input.bookingId);
+      if (!drv) return;
+      const offer: QuoteOffer = {
+        id: uid('qt'),
+        bookingId: input.bookingId,
+        driverId: drv.id,
+        driverName: drv.name,
+        driverRating: drv.rating,
+        vehicleLabel: veh?.brandModel ?? 'Camion Transporteur',
+        proposedPriceMad: input.proposedPriceMad,
+        estimatedArrivalMin: input.estimatedArrivalMin,
+        note: input.note,
+        status: 'propose',
+        createdAt: now,
+      };
+      const quoteNotif: AppNotification = {
+        id: uid('notif'),
+        userId: targetBooking?.clientId ?? 'u_client_1',
+        title: 'Nouveau devis reçu',
+        body: `${drv.name} propose ${input.proposedPriceMad} DH.`,
+        type: 'booking',
+        bookingId: input.bookingId,
+        read: false,
+        createdAt: now,
+      };
+
+      persist((prev) => ({
+        ...prev,
+        bookings: prev.bookings.map((b) =>
+          b.id === input.bookingId
+            ? { ...b, quoteOffers: [...b.quoteOffers, offer], updatedAt: now }
+            : b
+        ),
+        notifications: [quoteNotif, ...prev.notifications],
+      }));
+
+      (async () => {
+        await runSupabaseTask('insertQuoteOffer', () =>
+          supabase!.from('quote_offers').insert(toQuoteOfferInsert(offer))
+        );
+        await runSupabaseTask('touchBookingForQuote', () =>
+          supabase!.from('bookings').update({ updated_at: now }).eq('id', input.bookingId)
+        );
+        await runSupabaseTask('insertQuoteNotification', () =>
+          supabase!.from('notifications').insert(toNotificationInsert(quoteNotif))
+        );
+      })();
     },
-    [persist]
+    [state.drivers, state.vehicles, state.bookings, persist]
   );
 
   const acceptQuoteOffer = useCallback(
     (bookingId: string, quoteId: string) => {
       const now = new Date().toISOString();
+      const targetBooking = state.bookings.find((b) => b.id === bookingId);
+      const chosen = targetBooking?.quoteOffers.find((q) => q.id === quoteId);
+      const drv = chosen ? state.drivers.find((d) => d.id === chosen.driverId) : undefined;
+
       persist((prev) => ({
         ...prev,
         bookings: prev.bookings.map((b) => {
           if (b.id !== bookingId) return b;
-          const chosen = b.quoteOffers.find((q) => q.id === quoteId);
-          if (!chosen) return b;
-          const drv = prev.drivers.find((d) => d.id === chosen.driverId);
+          const qChosen = b.quoteOffers.find((q) => q.id === quoteId);
+          if (!qChosen) return b;
+          const qDrv = prev.drivers.find((d) => d.id === qChosen.driverId);
           return {
             ...b,
             status: 'acceptee',
-            driverId: chosen.driverId,
-            driverName: chosen.driverName,
-            driverCurrentCoord: drv?.location ?? b.originCoord,
+            driverId: qChosen.driverId,
+            driverName: qChosen.driverName,
+            driverCurrentCoord: qDrv?.location ?? b.originCoord,
             priceBreakdown: {
               ...b.priceBreakdown,
-              totalMad: chosen.proposedPriceMad,
-              commissionMad: Math.round(chosen.proposedPriceMad * 0.16),
+              totalMad: qChosen.proposedPriceMad,
+              commissionMad: Math.round(qChosen.proposedPriceMad * 0.16),
             },
             quoteOffers: b.quoteOffers.map((q) => ({
               ...q,
@@ -632,8 +835,42 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           };
         }),
       }));
+
+      if (targetBooking && chosen) {
+        const nextPriceBreakdown = {
+          ...targetBooking.priceBreakdown,
+          totalMad: chosen.proposedPriceMad,
+          commissionMad: Math.round(chosen.proposedPriceMad * 0.16),
+        };
+        const nextCoord = drv?.location ?? targetBooking.originCoord;
+        (async () => {
+          await runSupabaseTask('acceptQuoteBooking', () =>
+            supabase!
+              .from('bookings')
+              .update({
+                status: 'acceptee',
+                driver_id: chosen.driverId,
+                driver_name: chosen.driverName,
+                driver_current_coord: nextCoord as unknown as Json,
+                price_breakdown: nextPriceBreakdown as unknown as NonNullable<Json>,
+                updated_at: now,
+              })
+              .eq('id', bookingId)
+          );
+          await runSupabaseTask('acceptQuoteOfferRow', () =>
+            supabase!.from('quote_offers').update({ status: 'accepte' }).eq('id', quoteId)
+          );
+          await runSupabaseTask('rejectOtherQuoteOffers', () =>
+            supabase!
+              .from('quote_offers')
+              .update({ status: 'refuse' })
+              .eq('booking_id', bookingId)
+              .neq('id', quoteId)
+          );
+        })();
+      }
     },
-    [persist]
+    [state.bookings, state.drivers, persist]
   );
 
   const assignDriverToBooking = useCallback(
@@ -662,6 +899,29 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const now = new Date().toISOString();
+      const nextProof = {
+        ...booking.proofOfDelivery,
+        otpVerified: true,
+        photoUri: input.photoUri,
+        signatureSvgPath: input.signatureSvgPath,
+        signerName: input.signerName.trim() || booking.clientName,
+        deliveredAt: now,
+      };
+      const doneNotif: AppNotification = {
+        id: uid('notif'),
+        userId: booking.clientId,
+        title: `Prestation terminée (${booking.reference})`,
+        body: 'Livraison confirmée avec code OTP, photo et signature.',
+        type: 'booking',
+        bookingId: booking.id,
+        read: false,
+        createdAt: now,
+      };
+      const drv = booking.driverId
+        ? state.drivers.find((d) => d.id === booking.driverId)
+        : undefined;
+      const netEarning = booking.priceBreakdown.totalMad - booking.priceBreakdown.commissionMad;
+
       persist((prev) => ({
         ...prev,
         bookings: prev.bookings.map((b) =>
@@ -670,14 +930,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 ...b,
                 status: 'terminee',
                 driverCurrentCoord: b.destinationCoord,
-                proofOfDelivery: {
-                  ...b.proofOfDelivery,
-                  otpVerified: true,
-                  photoUri: input.photoUri,
-                  signatureSvgPath: input.signatureSvgPath,
-                  signerName: input.signerName.trim() || b.clientName,
-                  deliveredAt: now,
-                },
+                proofOfDelivery: nextProof,
                 updatedAt: now,
               }
             : b
@@ -687,30 +940,44 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             ? {
                 ...d,
                 totalTrips: d.totalTrips + 1,
-                totalEarningsMad:
-                  d.totalEarningsMad +
-                  (booking.priceBreakdown.totalMad - booking.priceBreakdown.commissionMad),
+                totalEarningsMad: d.totalEarningsMad + netEarning,
               }
             : d
         ),
-        notifications: [
-          {
-            id: uid('notif'),
-            userId: booking.clientId,
-            title: `Prestation terminée (${booking.reference})`,
-            body: 'Livraison confirmée avec code OTP, photo et signature.',
-            type: 'booking',
-            bookingId: booking.id,
-            read: false,
-            createdAt: now,
-          },
-          ...prev.notifications,
-        ],
+        notifications: [doneNotif, ...prev.notifications],
       }));
+
+      (async () => {
+        await runSupabaseTask('completeDeliveryBooking', () =>
+          supabase!
+            .from('bookings')
+            .update({
+              status: 'terminee',
+              driver_current_coord: booking.destinationCoord as unknown as Json,
+              proof_of_delivery: nextProof as unknown as NonNullable<Json>,
+              updated_at: now,
+            })
+            .eq('id', booking.id)
+        );
+        if (drv) {
+          await runSupabaseTask('updateDriverEarnings', () =>
+            supabase!
+              .from('drivers')
+              .update({
+                total_trips: drv.totalTrips + 1,
+                total_earnings_mad: drv.totalEarningsMad + netEarning,
+              })
+              .eq('id', drv.id)
+          );
+        }
+        await runSupabaseTask('insertDoneNotification', () =>
+          supabase!.from('notifications').insert(toNotificationInsert(doneNotif))
+        );
+      })();
 
       return { ok: true };
     },
-    [state.bookings, persist]
+    [state.bookings, state.drivers, persist]
   );
 
   const simulateDriverStepProgress = useCallback(
@@ -736,9 +1003,13 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const total = booking?.priceBreakdown.totalMad ?? 0;
       const ht = Math.round(total / 1.2);
       const tva = total - ht;
+      let invoiceNumber = `FAC-2026-${Math.floor(1000 + Math.random() * 8999)}`;
+      if (state.invoices.some((inv) => inv.invoiceNumber === invoiceNumber)) {
+        invoiceNumber = `FAC-2026-${Date.now().toString().slice(-5)}`;
+      }
       const invoice: Invoice = {
         id: uid('inv'),
-        invoiceNumber: `FAC-2026-${Math.floor(1000 + Math.random() * 8999)}`,
+        invoiceNumber,
         bookingId,
         bookingRef: booking?.reference ?? bookingId,
         clientName: booking?.clientName ?? 'Client',
@@ -763,6 +1034,17 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         createdAt: now,
       };
 
+      const payNotif: AppNotification = {
+        id: uid('notif'),
+        userId: booking?.clientId ?? 'u_client_1',
+        title: 'Paiement confirmé',
+        body: `Facture ${invoice.invoiceNumber} générée (${total} DH).`,
+        type: 'payment',
+        bookingId,
+        read: false,
+        createdAt: now,
+      };
+
       persist((prev) => ({
         ...prev,
         bookings: prev.bookings.map((b) =>
@@ -772,44 +1054,58 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ),
         payments: [payment, ...prev.payments],
         invoices: [invoice, ...prev.invoices],
-        notifications: [
-          {
-            id: uid('notif'),
-            userId: booking?.clientId ?? 'u_client_1',
-            title: 'Paiement confirmé',
-            body: `Facture ${invoice.invoiceNumber} générée (${total} DH).`,
-            type: 'payment',
-            bookingId,
-            read: false,
-            createdAt: now,
-          },
-          ...prev.notifications,
-        ],
+        notifications: [payNotif, ...prev.notifications],
       }));
+
+      (async () => {
+        await runSupabaseTask('updateBookingPaymentStatus', () =>
+          supabase!
+            .from('bookings')
+            .update({ payment_method: method, payment_status: 'paye', updated_at: now })
+            .eq('id', bookingId)
+        );
+        await runSupabaseTask('insertPayment', () =>
+          supabase!.from('payments').insert(toPaymentInsert(payment))
+        );
+        await runSupabaseTask('insertInvoice', () =>
+          supabase!.from('invoices').insert(toInvoiceInsert(invoice))
+        );
+        await runSupabaseTask('insertPaymentNotification', () =>
+          supabase!.from('notifications').insert(toNotificationInsert(payNotif))
+        );
+      })();
 
       return invoice;
     },
-    [state.bookings, state.companies, persist]
+    [state.bookings, state.companies, state.invoices, persist]
   );
 
   const refundPayment = useCallback(
     (paymentId: string) => {
-      persist((prev) => {
-        const pay = prev.payments.find((p) => p.id === paymentId);
-        return {
-          ...prev,
-          payments: prev.payments.map((p) =>
-            p.id === paymentId ? { ...p, status: 'rembourse' } : p
-          ),
-          bookings: pay
-            ? prev.bookings.map((b) =>
-                b.id === pay.bookingId ? { ...b, paymentStatus: 'rembourse' } : b
-              )
-            : prev.bookings,
-        };
-      });
+      const pay = state.payments.find((p) => p.id === paymentId);
+      persist((prev) => ({
+        ...prev,
+        payments: prev.payments.map((p) =>
+          p.id === paymentId ? { ...p, status: 'rembourse' } : p
+        ),
+        bookings: pay
+          ? prev.bookings.map((b) =>
+              b.id === pay.bookingId ? { ...b, paymentStatus: 'rembourse' } : b
+            )
+          : prev.bookings,
+      }));
+      if (pay) {
+        (async () => {
+          await runSupabaseTask('refundPaymentRow', () =>
+            supabase!.from('payments').update({ status: 'rembourse' }).eq('id', paymentId)
+          );
+          await runSupabaseTask('refundBookingStatus', () =>
+            supabase!.from('bookings').update({ payment_status: 'rembourse' }).eq('id', pay.bookingId)
+          );
+        })();
+      }
     },
-    [persist]
+    [state.payments, persist]
   );
 
   const submitReview = useCallback(
@@ -827,6 +1123,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         tags: input.tags,
         createdAt: new Date().toISOString(),
       };
+      const clientUser = state.users.find((u) => u.id === booking.clientId);
       persist((prev) => ({
         ...prev,
         reviews: [rev, ...prev.reviews],
@@ -834,8 +1131,19 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           u.id === booking.clientId ? { ...u, loyaltyPoints: u.loyaltyPoints + 15 } : u
         ),
       }));
+      runSupabaseTask('insertReview', () =>
+        supabase!.from('reviews').insert(toReviewInsert(rev))
+      );
+      if (clientUser) {
+        runSupabaseTask('awardReviewPoints', () =>
+          supabase!
+            .from('app_users')
+            .update({ loyalty_points: clientUser.loyaltyPoints + 15 })
+            .eq('id', clientUser.id)
+        );
+      }
     },
-    [state.bookings, persist]
+    [state.bookings, state.users, persist]
   );
 
   const sendChatMessage = useCallback(
@@ -855,6 +1163,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...prev,
         messages: [...prev.messages, msg],
       }));
+      runSupabaseTask('insertChatMessage', () =>
+        supabase!.from('chat_messages').insert(toMessageInsert(msg))
+      );
     },
     [currentUser, state.users, persist]
   );
@@ -865,79 +1176,121 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...prev,
         notifications: prev.notifications.map((n) => (n.id === id ? { ...n, read: true } : n)),
       }));
+      runSupabaseTask('markNotificationRead', () =>
+        supabase!.from('notifications').update({ read: true }).eq('id', id)
+      );
     },
     [persist]
   );
 
   const markAllNotificationsRead = useCallback(() => {
+    const uidFilter = currentUser?.id;
     persist((prev) => ({
       ...prev,
-      notifications: prev.notifications.map((n) => ({ ...n, read: true })),
+      notifications: prev.notifications.map((n) =>
+        !uidFilter || n.userId === uidFilter ? { ...n, read: true } : n
+      ),
     }));
-  }, [persist]);
+    runSupabaseTask('markAllNotificationsRead', () => {
+      const q = supabase!.from('notifications').update({ read: true }).eq('read', false);
+      return uidFilter ? q.eq('user_id', uidFilter) : q;
+    });
+  }, [currentUser?.id, persist]);
 
   const toggleDriverAvailability = useCallback(
     (driverId: string) => {
+      const target = state.drivers.find((d) => d.id === driverId);
       persist((prev) => ({
         ...prev,
         drivers: prev.drivers.map((d) =>
           d.id === driverId ? { ...d, isOnline: !d.isOnline } : d
         ),
       }));
+      if (target) {
+        runSupabaseTask('toggleDriverAvailability', () =>
+          supabase!
+            .from('drivers')
+            .update({ is_online: !target.isOnline })
+            .eq('id', driverId)
+        );
+      }
     },
-    [persist]
+    [state.drivers, persist]
   );
 
   const addDriverVehicle = useCallback(
     (vehicle: Omit<Vehicle, 'id'>) => {
+      const created: Vehicle = { ...vehicle, id: uid('veh') };
       persist((prev) => ({
         ...prev,
-        vehicles: [...prev.vehicles, { ...vehicle, id: uid('veh') }],
+        vehicles: [...prev.vehicles, created],
       }));
+      runSupabaseTask('insertDriverVehicle', () =>
+        supabase!.from('vehicles').insert(toVehicleInsert(created))
+      );
     },
     [persist]
   );
 
   const addOrUpdateDriverDocument = useCallback(
     (doc: Omit<DriverDocument, 'id' | 'status'>) => {
-      persist((prev) => {
-        const existing = prev.documents.find(
-          (d) => d.driverId === doc.driverId && d.type === doc.type
-        );
-        if (existing) {
-          return {
-            ...prev,
-            documents: prev.documents.map((d) =>
-              d.id === existing.id ? { ...d, ...doc, status: 'en_attente' } : d
-            ),
-          };
-        }
-        return {
-          ...prev,
-          documents: [...prev.documents, { ...doc, id: uid('doc'), status: 'en_attente' }],
-        };
-      });
+      const existing = state.documents.find(
+        (d) => d.driverId === doc.driverId && d.type === doc.type
+      );
+      const docRow: DriverDocument = existing
+        ? { ...existing, ...doc, status: 'en_attente' }
+        : { ...doc, id: uid('doc'), status: 'en_attente' };
+      persist((prev) => ({
+        ...prev,
+        documents: existing
+          ? prev.documents.map((d) => (d.id === existing.id ? docRow : d))
+          : [...prev.documents, docRow],
+      }));
+      runSupabaseTask('upsertDriverDocument', () =>
+        supabase!.from('driver_documents').upsert(toDocumentInsert(docRow))
+      );
     },
-    [persist]
+    [state.documents, persist]
   );
 
   const validateDriverDocument = useCallback(
     (docId: string, status: DocumentStatus) => {
+      const nextDocs = state.documents.map((d) => (d.id === docId ? { ...d, status } : d));
+      const target = nextDocs.find((d) => d.id === docId);
+      const targetDriverAllValid = target
+        ? (() => {
+            const drvDocs = nextDocs.filter((d) => d.driverId === target.driverId);
+            return drvDocs.length > 0 && drvDocs.every((d) => d.status === 'valide');
+          })()
+        : undefined;
+
       persist((prev) => {
-        const nextDocs = prev.documents.map((d) => (d.id === docId ? { ...d, status } : d));
-        const target = nextDocs.find((d) => d.id === docId);
-        const nextDrivers = target
+        const updatedDocs = prev.documents.map((d) => (d.id === docId ? { ...d, status } : d));
+        const tgt = updatedDocs.find((d) => d.id === docId);
+        const nextDrivers = tgt
           ? prev.drivers.map((drv) => {
-              if (drv.id !== target.driverId) return drv;
-              const drvDocs = nextDocs.filter((d) => d.driverId === drv.id);
+              if (drv.id !== tgt.driverId) return drv;
+              const drvDocs = updatedDocs.filter((d) => d.driverId === drv.id);
               const allValid = drvDocs.length > 0 && drvDocs.every((d) => d.status === 'valide');
               return { ...drv, isVerified: allValid };
             })
           : prev.drivers;
-        return { ...prev, documents: nextDocs, drivers: nextDrivers };
+        return { ...prev, documents: updatedDocs, drivers: nextDrivers };
       });
+
+      runSupabaseTask('validateDriverDocument', () =>
+        supabase!.from('driver_documents').update({ status }).eq('id', docId)
+      );
+      if (target && targetDriverAllValid !== undefined) {
+        runSupabaseTask('updateDriverVerified', () =>
+          supabase!
+            .from('drivers')
+            .update({ is_verified: targetDriverAllValid })
+            .eq('id', target.driverId)
+        );
+      }
     },
-    [persist]
+    [state.documents, persist]
   );
 
   const updatePricingRule = useCallback(
@@ -948,30 +1301,51 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           r.service === service ? { ...r, ...patch } : r
         ),
       }));
+      const dbPatch: Database['public']['Tables']['pricing_rules']['Update'] = {};
+      if (patch.label !== undefined) dbPatch.label = patch.label;
+      if (patch.baseFareMad !== undefined) dbPatch.base_fare_mad = patch.baseFareMad;
+      if (patch.perKmMad !== undefined) dbPatch.per_km_mad = patch.perKmMad;
+      if (patch.perMinMad !== undefined) dbPatch.per_min_mad = patch.perMinMad;
+      if (patch.commissionPct !== undefined) dbPatch.commission_pct = patch.commissionPct;
+      if (Object.keys(dbPatch).length > 0) {
+        runSupabaseTask('updatePricingRule', () =>
+          supabase!.from('pricing_rules').update(dbPatch).eq('service', service)
+        );
+      }
     },
     [persist]
   );
 
   const addPromotion = useCallback(
     (promo: Omit<Promotion, 'id'>) => {
+      const created: Promotion = { ...promo, id: uid('promo') };
       persist((prev) => ({
         ...prev,
-        promotions: [{ ...promo, id: uid('promo') }, ...prev.promotions],
+        promotions: [created, ...prev.promotions],
       }));
+      runSupabaseTask('insertPromotion', () =>
+        supabase!.from('promotions').insert(toPromotionInsert(created))
+      );
     },
     [persist]
   );
 
   const togglePromotionActive = useCallback(
     (promoId: string) => {
+      const target = state.promotions.find((p) => p.id === promoId);
       persist((prev) => ({
         ...prev,
         promotions: prev.promotions.map((p) =>
           p.id === promoId ? { ...p, isActive: !p.isActive } : p
         ),
       }));
+      if (target) {
+        runSupabaseTask('togglePromotionActive', () =>
+          supabase!.from('promotions').update({ is_active: !target.isActive }).eq('id', promoId)
+        );
+      }
     },
-    [persist]
+    [state.promotions, persist]
   );
 
   const createComplaint = useCallback(
@@ -993,6 +1367,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...prev,
         complaints: [cmp, ...prev.complaints],
       }));
+      runSupabaseTask('insertComplaint', () =>
+        supabase!.from('complaints').insert(toComplaintInsert(cmp))
+      );
     },
     [state.bookings, state.users, currentUser, persist]
   );
@@ -1005,6 +1382,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           c.id === complaintId ? { ...c, status, resolutionNote } : c
         ),
       }));
+      runSupabaseTask('resolveComplaint', () =>
+        supabase!
+          .from('complaints')
+          .update({ status, resolution_note: resolutionNote ?? null })
+          .eq('id', complaintId)
+      );
     },
     [persist]
   );
@@ -1012,6 +1395,10 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const addCompanyCollaborator = useCallback(
     (companyId: string, collaboratorLabel: string) => {
       if (!collaboratorLabel.trim()) return;
+      const target = state.companies.find((c) => c.id === companyId);
+      const nextCollaborators = target
+        ? [...target.collaborators, collaboratorLabel.trim()]
+        : [collaboratorLabel.trim()];
       persist((prev) => ({
         ...prev,
         companies: prev.companies.map((c) =>
@@ -1020,19 +1407,29 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             : c
         ),
       }));
+      runSupabaseTask('addCompanyCollaborator', () =>
+        supabase!
+          .from('companies')
+          .update({ collaborators: nextCollaborators })
+          .eq('id', companyId)
+      );
     },
-    [persist]
+    [state.companies, persist]
   );
 
   const addSavedAddress = useCallback(
     (addr: Omit<SavedAddress, 'id'>) => {
       if (!addr.label.trim() || !addr.address.trim()) return;
+      const created: SavedAddress = { ...addr, id: uid('fav') };
       persist((prev) => ({
         ...prev,
-        savedAddresses: [...prev.savedAddresses, { ...addr, id: uid('fav') }],
+        savedAddresses: [...prev.savedAddresses, created],
       }));
+      runSupabaseTask('insertSavedAddress', () =>
+        supabase!.from('saved_addresses').insert(toSavedAddressInsert(created, currentUser?.id))
+      );
     },
-    [persist]
+    [currentUser?.id, persist]
   );
 
   const removeSavedAddress = useCallback(
@@ -1041,6 +1438,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         ...prev,
         savedAddresses: prev.savedAddresses.filter((a) => a.id !== id),
       }));
+      runSupabaseTask('deleteSavedAddress', () =>
+        supabase!.from('saved_addresses').delete().eq('id', id)
+      );
     },
     [persist]
   );
@@ -1061,23 +1461,27 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         status: 'ouverte',
         createdAt: now,
       };
+      const sosNotif: AppNotification = {
+        id: uid('notif'),
+        userId: user.id,
+        title: 'Alerte SOS transmise',
+        body: `L’équipe sécurité & logistique suit votre course ${booking?.reference ?? ''}.`,
+        type: 'system',
+        bookingId,
+        read: false,
+        createdAt: now,
+      };
       persist((prev) => ({
         ...prev,
         complaints: [sosComplaint, ...prev.complaints],
-        notifications: [
-          {
-            id: uid('notif'),
-            userId: user.id,
-            title: 'Alerte SOS transmise',
-            body: `L’équipe sécurité & logistique suit votre course ${booking?.reference ?? ''}.`,
-            type: 'system',
-            bookingId,
-            read: false,
-            createdAt: now,
-          },
-          ...prev.notifications,
-        ],
+        notifications: [sosNotif, ...prev.notifications],
       }));
+      runSupabaseTask('insertSosComplaint', () =>
+        supabase!.from('complaints').insert(toComplaintInsert(sosComplaint))
+      );
+      runSupabaseTask('insertSosNotification', () =>
+        supabase!.from('notifications').insert(toNotificationInsert(sosNotif))
+      );
     },
     [state.bookings, state.users, currentUser, persist]
   );
@@ -1085,15 +1489,19 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const resetDemoData = useCallback(() => {
     AsyncStorage.removeItem(STORAGE_KEY).catch(() => {});
     setState(DEFAULT_STATE);
-  }, []);
+    hydrateFromRemote().catch(() => {});
+  }, [hydrateFromRemote]);
 
   const value: AppStoreContextValue = {
     ...state,
     isHydrated,
+    isSyncing,
+    isDbConnected,
     currentUser,
     currentDriverProfile,
     currentCompany,
     unreadNotificationsCount,
+    refreshData,
     loginWithEmail,
     loginAsDemoRole,
     registerUser,
