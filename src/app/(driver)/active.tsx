@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
+import * as Linking from 'expo-linking';
 import React, { useState } from 'react';
 import {
   Image,
@@ -17,6 +18,7 @@ import { InteractiveMap } from '@/components/InteractiveMap';
 import { SignaturePad } from '@/components/SignaturePad';
 import { StatusStepper } from '@/components/StatusStepper';
 import { useAppStore } from '@/store/AppStoreContext';
+import { useDriverTracking } from '@/hooks/useDriverTracking';
 import { COLORS, RADIUS } from '@/theme/tokens';
 import { showAlert } from '@/utils/alerts';
 import { formatMoney, getNextDriverStatus, STATUS_META } from '@/utils/calculations';
@@ -28,6 +30,7 @@ export default function DriverActiveScreen() {
     bookings,
     updateBookingStatus,
     completeDeliveryWithProof,
+    publishDriverLocation,
   } = useAppStore();
 
   const [proofModal, setProofModal] = useState(false);
@@ -42,6 +45,7 @@ export default function DriverActiveScreen() {
       b.status !== 'terminee' &&
       b.status !== 'annulee'
   );
+  const tracking = useDriverTracking(activeBooking?.id, publishDriverLocation);
 
   if (!activeBooking) {
     return (
@@ -125,6 +129,25 @@ export default function DriverActiveScreen() {
           etaMinutes={activeBooking.estimatedDurationMin}
           height={215}
         />
+
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Partage de position</Text>
+          <Text style={styles.addr}>{tracking.status}</Text>
+          <Pressable onPress={tracking.toggle} accessibilityRole="button">
+            <Text style={styles.cardTitle}>
+              {tracking.enabled ? 'Arrêter le partage GPS' : 'Activer le GPS pour cette prestation'}
+            </Text>
+          </Pressable>
+          <Text style={styles.addr}>Le partage s’arrête en quittant cet écran ou en arrière-plan.</Text>
+          <Pressable accessibilityRole="button" onPress={() => {
+            const target = activeBooking.status === 'chauffeur_en_route'
+              ? activeBooking.originCoord : activeBooking.destinationCoord;
+            const url = `https://www.google.com/maps/dir/?api=1&destination=${target.latitude},${target.longitude}&travelmode=driving`;
+            void Linking.openURL(url).catch(() => showAlert('Navigation', 'Impossible d’ouvrir la carte.'));
+          }}>
+            <Text style={styles.cardTitle}>Ouvrir la navigation</Text>
+          </Pressable>
+        </View>
 
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Feuille de route</Text>

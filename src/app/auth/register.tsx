@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -12,52 +12,55 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAppStore } from '@/store/AppStoreContext';
+import { isSupabaseConfigured } from '@/lib/supabase';
 import { COLORS, RADIUS } from '@/theme/tokens';
 import { UserRole } from '@/types/models';
 import { showAlert } from '@/utils/alerts';
 
 export default function RegisterScreen() {
   const router = useRouter();
-  const { registerUser } = useAppStore();
+  const { registerUser, currentUser } = useAppStore();
 
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('+212 6 ');
   const [role, setRole] = useState<UserRole>('client');
   const [isCompany, setIsCompany] = useState(false);
   const [companyName, setCompanyName] = useState('');
-  const [otpSent, setOtpSent] = useState(false);
-  const [otpCode, setOtpCode] = useState('4920');
+  useEffect(() => {
+    if (!currentUser || currentUser.isSuspended) return;
+    if (currentUser.role === 'driver') router.replace('/(driver)');
+    else if (currentUser.role === 'admin' || currentUser.role === 'logistics') router.replace('/(admin)');
+    else router.replace('/(client)');
+  }, [currentUser, router]);
 
-  const handleRegister = () => {
+  const handleRegister = async () => {
+    if (busy) return;
+    if (!isSupabaseConfigured && password !== 'demo1234') {
+      showAlert('Mode démonstration', 'Utilisez le mot de passe demo1234.');
+      return;
+    }
+    if (password.length < 8) { showAlert('Mot de passe', 'Saisissez au moins 8 caractères.'); return; }
     if (!name.trim() || !email.trim() || phone.trim().length < 8) {
       showAlert('Champs requis', 'Veuillez renseigner votre nom, e-mail et téléphone.');
       return;
     }
-    if (!otpSent) {
-      setOtpSent(true);
-      showAlert(
-        'Vérification SMS',
-        `Un code OTP de vérification (4920) a été envoyé au ${phone}.`
-      );
-      return;
-    }
-    if (otpCode.trim().length < 4) {
-      showAlert('Code OTP', 'Veuillez saisir le code à 4 chiffres.');
-      return;
-    }
-
-    const created = registerUser({
+    setBusy(true);
+    try {
+    await registerUser({
       name,
+      password,
       email,
       phone,
       role,
       companyName: isCompany ? companyName : undefined,
     });
 
-    if (created.role === 'driver') router.replace('/(driver)');
-    else if (created.role === 'admin' || created.role === 'logistics') router.replace('/(admin)');
-    else router.replace('/(client)');
+    } catch (error) {
+      showAlert('Inscription', error instanceof Error ? error.message : 'Veuillez réessayer.');
+    } finally { setBusy(false); }
   };
 
   return (
@@ -69,7 +72,7 @@ export default function RegisterScreen() {
 
         <Text style={styles.title}>Créer un compte</Text>
         <Text style={styles.subtitle}>
-          Inscription avec vérification du numéro de téléphone et choix du profil
+          Créez votre compte et confirmez votre adresse e-mail.
         </Text>
 
         <View style={styles.form}>
@@ -109,6 +112,8 @@ export default function RegisterScreen() {
             placeholder="mehdi@exemple.ma"
           />
 
+          <Text style={styles.label}>Mot de passe</Text>
+          <TextInput style={styles.input} value={password} onChangeText={setPassword} secureTextEntry placeholder="8 caractères minimum" />
           <Text style={styles.label}>Numéro de téléphone</Text>
           <TextInput
             style={styles.input}
@@ -118,7 +123,7 @@ export default function RegisterScreen() {
             placeholder="+212 6 XX XX XX XX"
           />
 
-          {role === 'client' && (
+          {!isSupabaseConfigured && role === 'client' && (
             <View style={styles.switchRow}>
               <View style={{ flex: 1 }}>
                 <Text style={styles.label}>Compte professionnel (Entreprise)</Text>
@@ -140,22 +145,9 @@ export default function RegisterScreen() {
             </>
           )}
 
-          {otpSent && (
-            <View style={styles.otpBox}>
-              <Text style={styles.label}>Code OTP de vérification téléphone</Text>
-              <TextInput
-                style={styles.input}
-                value={otpCode}
-                onChangeText={setOtpCode}
-                keyboardType="number-pad"
-                maxLength={6}
-              />
-            </View>
-          )}
-
-          <Pressable style={styles.submitBtn} onPress={handleRegister}>
+          <Pressable style={styles.submitBtn} onPress={handleRegister} disabled={busy}>
             <Text style={styles.submitText}>
-              {otpSent ? 'Valider l’inscription' : 'Vérifier le téléphone (OTP)'}
+              {busy ? 'Inscription…' : 'Créer mon compte'}
             </Text>
           </Pressable>
         </View>

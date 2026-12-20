@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
+import * as Linking from 'expo-linking';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Modal,
@@ -15,26 +16,43 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAppStore } from '@/store/AppStoreContext';
 import { COLORS, RADIUS } from '@/theme/tokens';
+import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import { showAlert } from '@/utils/alerts';
+import type { UserRole } from '@/types/models';
+
+const roles: { id: UserRole; label: string }[] = [
+  { id: 'client', label: 'Client' },
+  { id: 'driver', label: 'Chauffeur' },
+  { id: 'logistics', label: 'Logistique' },
+  { id: 'admin', label: 'Admin' },
+];
 
 export default function LoginScreen() {
   const router = useRouter();
-  const { loginWithEmail, users } = useAppStore();
-  const [email, setEmail] = useState('salma.bennani@atlas-pro.ma');
-  const [password, setPassword] = useState('********');
+  const { loginWithEmail, users, currentUser } = useAppStore();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [role, setRole] = useState<UserRole>('client');
+  const [busy, setBusy] = useState(false);
   const [otpModal, setOtpModal] = useState(false);
   const [resetEmail, setResetEmail] = useState('');
 
-  const handleLogin = () => {
-    const res = loginWithEmail(email);
-    if (!res.ok) {
-      showAlert('Connexion impossible', res.error);
-      return;
-    }
-    const u = users.find((x) => x.email.toLowerCase() === email.trim().toLowerCase());
-    if (u?.role === 'driver') router.replace('/(driver)');
-    else if (u?.role === 'admin' || u?.role === 'logistics') router.replace('/(admin)');
+  useEffect(() => {
+    if (!currentUser || currentUser.isSuspended) return;
+    if (currentUser.role === 'driver') router.replace('/(driver)');
+    else if (currentUser.role === 'admin' || currentUser.role === 'logistics') router.replace('/(admin)');
     else router.replace('/(client)');
+  }, [currentUser, router]);
+
+  const handleLogin = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await loginWithEmail(email, password, role);
+      if (!res.ok) { showAlert('Connexion impossible', res.error ?? 'Veuillez réessayer.'); return; }
+    } catch {
+      showAlert('Connexion impossible', 'Vérifiez votre connexion Internet.');
+    } finally { setBusy(false); }
   };
 
   return (
@@ -54,6 +72,20 @@ export default function LoginScreen() {
           </Text>
 
           <View style={styles.form}>
+            <Text style={styles.label}>Votre rôle</Text>
+            <View style={styles.roleRow}>
+              {roles.map((item) => (
+                <Pressable
+                  key={item.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: role === item.id }}
+                  style={[styles.roleChip, role === item.id && styles.roleSelected]}
+                  onPress={() => setRole(item.id)}
+                >
+                  <Text style={[styles.roleText, role === item.id && styles.roleSelectedText]}>{item.label}</Text>
+                </Pressable>
+              ))}
+            </View>
             <Text style={styles.label}>Adresse e-mail</Text>
             <TextInput
               style={styles.input}
@@ -77,13 +109,13 @@ export default function LoginScreen() {
               <Text style={styles.forgotText}>Mot de passe oublié ? Réinitialiser</Text>
             </Pressable>
 
-            <Pressable style={styles.submitBtn} onPress={handleLogin}>
-              <Text style={styles.submitText}>Se connecter</Text>
+            <Pressable style={styles.submitBtn} onPress={handleLogin} disabled={busy}>
+              <Text style={styles.submitText}>{busy ? 'Connexion…' : 'Se connecter'}</Text>
             </Pressable>
           </View>
 
-          <View style={styles.accountsHint}>
-            <Text style={styles.hintTitle}>Comptes de démonstration disponibles :</Text>
+          {!isSupabaseConfigured && <View style={styles.accountsHint}>
+            <Text style={styles.hintTitle}>Comptes de démonstration · mot de passe : demo1234</Text>
             {users.map((u) => (
               <Pressable
                 key={u.id}
@@ -94,7 +126,7 @@ export default function LoginScreen() {
                 <Text style={styles.hintEmail}>{u.email}</Text>
               </Pressable>
             ))}
-          </View>
+          </View>}
 
           <Pressable style={styles.footerLink} onPress={() => router.push('/auth/register')}>
             <Text style={styles.footerText}>
@@ -109,7 +141,7 @@ export default function LoginScreen() {
           <View style={styles.modalCard}>
             <Text style={styles.modalTitle}>Réinitialisation du mot de passe</Text>
             <Text style={styles.modalDesc}>
-              Saisissez votre e-mail ou téléphone pour recevoir un code de vérification OTP.
+              Saisissez votre e-mail pour recevoir un lien de réinitialisation.
             </Text>
             <TextInput
               style={styles.input}
@@ -124,11 +156,22 @@ export default function LoginScreen() {
               <Pressable
                 style={styles.modalConfirm}
                 onPress={() => {
-                  setOtpModal(false);
-                  showAlert('Code OTP envoyé', 'Un lien de réinitialisation a été envoyé.');
+                  if (!supabase || !resetEmail.trim()) {
+                    showAlert('Réinitialisation', 'Saisissez votre e-mail. Supabase est requis.');
+                    return;
+                  }
+                  void supabase.auth.resetPasswordForEmail(resetEmail.trim(), {
+                    redirectTo: Linking.createURL('auth/recovery'),
+                  }).then(({ error }) => {
+                    if (error) showAlert('Réinitialisation', error.message);
+                    else {
+                      setOtpModal(false);
+                      showAlert('Réinitialisation', 'Si ce compte existe, un lien a été envoyé.');
+                    }
+                  }).catch(() => showAlert('Réinitialisation', 'Vérifiez votre connexion Internet.'));
                 }}
               >
-                <Text style={styles.modalConfirmText}>Envoyer OTP</Text>
+                <Text style={styles.modalConfirmText}>Envoyer le lien</Text>
               </Pressable>
             </View>
           </View>
@@ -162,6 +205,11 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   label: { fontSize: 13, fontWeight: '700', color: COLORS.slate },
+  roleRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  roleChip: { borderWidth: 1, borderColor: COLORS.border, borderRadius: RADIUS.md, paddingHorizontal: 12, paddingVertical: 8 },
+  roleSelected: { backgroundColor: COLORS.primaryLight, borderColor: COLORS.primaryLight },
+  roleText: { color: COLORS.navy, fontWeight: '600' },
+  roleSelectedText: { color: '#FFF' },
   input: {
     backgroundColor: COLORS.surfaceAlt,
     borderRadius: RADIUS.md,

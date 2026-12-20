@@ -201,7 +201,7 @@ export default function BookScreen() {
       }
       setOriginLoc({ id: 'gps_origin', label, coord });
     } catch {
-      showAlert('GPS indisponible', 'Utilisation de la position simulée à Casablanca.');
+      showAlert('GPS indisponible', 'Vérifiez les services de localisation et réessayez.');
     } finally {
       setGpsLoading(false);
     }

@@ -100,7 +100,7 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
       onDeviceLocation?.(coord);
       setGpsStatus('Position GPS synchronisée');
     } catch {
-      setGpsStatus('Position simulée (Casablanca)');
+      setGpsStatus('GPS indisponible');
     } finally {
       setLocating(false);
     }
@@ -214,17 +214,17 @@ export const InteractiveMap: React.FC<InteractiveMapProps> = ({
         </View>
       )}
 
-      {/* GPS recenter button */}
-      <Pressable style={styles.gpsBtn} onPress={handleUseMyLocation}>
+      {onDeviceLocation && <Pressable style={styles.gpsBtn} onPress={handleUseMyLocation}>
         {locating ? (
           <ActivityIndicator size="small" color={COLORS.primary} />
         ) : (
           <Ionicons name="locate" size={18} color={COLORS.navy} />
         )}
-      </Pressable>
+      </Pressable>}
 
       {/* Legend */}
       <View style={styles.legend}>
+        <Text style={styles.legendText}>Schéma</Text>
         <View style={styles.legendItem}>
           <View style={[styles.legendDot, { backgroundColor: serviceColor }]} />
           <Text style={styles.legendText}>Départ</Text>

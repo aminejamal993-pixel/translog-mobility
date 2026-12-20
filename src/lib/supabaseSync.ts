@@ -103,7 +103,7 @@ export function toCompanyInsert(company: CompanyAccount): Tables['companies']['I
   };
 }
 
-function mapUserRow(row: Tables['app_users']['Row']): User {
+export function mapUserRow(row: Tables['app_users']['Row']): User {
   return {
     id: row.id,
     name: row.name,

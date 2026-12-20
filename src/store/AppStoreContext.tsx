@@ -1,8 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Linking from 'expo-linking';
+import { AppState, Platform } from 'react-native';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import {
   fetchAppStateFromSupabase,
+  mapUserRow,
   insertBookingWithStops,
   runSupabaseTask,
   toCompanyInsert,
@@ -136,9 +139,10 @@ interface AppStoreContextValue extends PersistedState {
   currentCompany: CompanyAccount | null;
   unreadNotificationsCount: number;
   refreshData: () => Promise<void>;
+  publishDriverLocation: (bookingId: string, coord: { latitude: number; longitude: number }) => Promise<void>;
 
   // Auth & Accounts
-  loginWithEmail: (email: string) => { ok: boolean; error?: string };
+  loginWithEmail: (email: string, password: string, role?: UserRole) => Promise<{ ok: boolean; error?: string; role?: UserRole }>;
   loginAsDemoRole: (role: UserRole) => void;
   registerUser: (input: {
     name: string;
@@ -146,7 +150,8 @@ interface AppStoreContextValue extends PersistedState {
     phone: string;
     role: UserRole;
     companyName?: string;
-  }) => User;
+    password: string;
+  }) => Promise<User>;
   logout: () => void;
   updateCurrentUserProfile: (patch: Partial<Pick<User, 'name' | 'phone' | 'email' | 'phoneVerified'>>) => void;
   toggleUserSuspension: (userId: string) => void;
@@ -244,7 +249,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           vehicleTypes: remote.vehicleTypes.length > 0 ? remote.vehicleTypes : prev.vehicleTypes,
           pricingRules: remote.pricingRules.length > 0 ? remote.pricingRules : prev.pricingRules,
         };
-        AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
+        if (!supabase) AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
         return next;
       });
     } finally {
@@ -260,10 +265,21 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     let active = true;
     (async () => {
       try {
-        const raw = await AsyncStorage.getItem(STORAGE_KEY);
+        if (supabase) await AsyncStorage.removeItem(STORAGE_KEY);
+        const raw = supabase ? null : await AsyncStorage.getItem(STORAGE_KEY);
         if (raw && active) {
           const parsed = JSON.parse(raw) as Partial<PersistedState>;
-          setState({ ...DEFAULT_STATE, ...parsed });
+          setState({ ...DEFAULT_STATE, ...parsed, currentUserId: supabase ? null : parsed.currentUserId ?? null });
+        }
+        if (supabase) {
+          const { data } = await supabase.auth.getSession();
+          if (data.session) {
+            const profile = await supabase.from('app_users').select('*').eq('auth_user_id', data.session.user.id).maybeSingle();
+            if (profile.data && !profile.data.is_suspended) {
+              const user = mapUserRow(profile.data);
+              setState((prev) => ({ ...prev, users: [...prev.users.filter((u) => u.id !== user.id), user], currentUserId: user.id }));
+            } else await supabase.auth.signOut();
+          }
         }
         await hydrateFromRemote();
       } catch {
@@ -276,6 +292,25 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       active = false;
     };
   }, [hydrateFromRemote]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    const { data } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_OUT') setState(DEFAULT_STATE);
+    });
+    if (Platform.OS === 'web') return () => data.subscription.unsubscribe();
+    const updateRefresh = (state: string | null | undefined) => {
+      if (state === 'active') supabase?.auth.startAutoRefresh();
+      else supabase?.auth.stopAutoRefresh();
+    };
+    updateRefresh(AppState.currentState);
+    const listener = AppState.addEventListener('change', updateRefresh);
+    return () => {
+      listener.remove();
+      data.subscription.unsubscribe();
+      supabase?.auth.stopAutoRefresh();
+    };
+  }, []);
 
   // Subscribe to Supabase Realtime updates on operational tables
   useEffect(() => {
@@ -307,52 +342,9 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const persist = useCallback((updater: (prev: PersistedState) => PersistedState) => {
     setState((prev) => {
       const next = updater(prev);
-      AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
+      if (!supabase) AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
       return next;
     });
-  }, []);
-
-  // Live GPS simulation for active in-transit bookings
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setState((prev) => {
-        const active = prev.bookings.filter(
-          (b) =>
-            b.status === 'chauffeur_en_route' ||
-            b.status === 'en_cours' ||
-            b.status === 'transport'
-        );
-        if (active.length === 0) return prev;
-
-        let changed = false;
-        const nextBookings = prev.bookings.map((b) => {
-          if (
-            b.status !== 'chauffeur_en_route' &&
-            b.status !== 'en_cours' &&
-            b.status !== 'transport'
-          ) {
-            return b;
-          }
-          const target = b.status === 'chauffeur_en_route' ? b.originCoord : b.destinationCoord;
-          const cur = b.driverCurrentCoord ?? b.originCoord;
-          const dLat = target.latitude - cur.latitude;
-          const dLon = target.longitude - cur.longitude;
-          if (Math.abs(dLat) < 0.0005 && Math.abs(dLon) < 0.0005) {
-            return b;
-          }
-          changed = true;
-          return {
-            ...b,
-            driverCurrentCoord: {
-              latitude: cur.latitude + dLat * 0.14,
-              longitude: cur.longitude + dLon * 0.14,
-            },
-          };
-        });
-        return changed ? { ...prev, bookings: nextBookings } : prev;
-      });
-    }, 3500);
-    return () => clearInterval(interval);
   }, []);
 
   const currentUser = useMemo(
@@ -361,9 +353,33 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const currentDriverProfile = useMemo(() => {
-    if (!currentUser) return null;
-    return state.drivers.find((d) => d.userId === currentUser.id) ?? state.drivers[0] ?? null;
+    if (currentUser?.role !== 'driver') return null;
+    return state.drivers.find((d) => d.userId === currentUser.id) ?? null;
   }, [currentUser, state.drivers]);
+
+  const publishDriverLocation = useCallback(async (
+    bookingId: string, coord: { latitude: number; longitude: number }
+  ) => {
+    const driver = currentDriverProfile;
+    const booking = state.bookings.find((b) => b.id === bookingId);
+    if (!driver || booking?.driverId !== driver.id || booking.status === 'terminee' || booking.status === 'annulee') {
+      throw new Error('Prestation active introuvable.');
+    }
+    if (!Number.isFinite(coord.latitude) || !Number.isFinite(coord.longitude) ||
+      Math.abs(coord.latitude) > 90 || Math.abs(coord.longitude) > 180) {
+      throw new Error('Position GPS invalide.');
+    }
+    if (supabase) {
+      const bookingResult = await supabase.from('bookings')
+        .update({ driver_current_coord: coord, updated_at: new Date().toISOString() })
+        .eq('id', bookingId).eq('driver_id', driver.id);
+      if (bookingResult.error) throw new Error(bookingResult.error.message);
+    }
+    persist((prev) => ({
+      ...prev,
+      bookings: prev.bookings.map((b) => b.id === bookingId ? { ...b, driverCurrentCoord: coord } : b),
+    }));
+  }, [currentDriverProfile, state.bookings, persist]);
 
   const currentCompany = useMemo(() => {
     if (!currentUser?.companyId) return null;
@@ -379,23 +395,43 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const loginWithEmail = useCallback(
-    (email: string) => {
+    async (email: string, password: string, role?: UserRole): Promise<{ ok: boolean; error?: string; role?: UserRole }> => {
       const normalized = email.trim().toLowerCase();
-      const user = state.users.find((u) => u.email.toLowerCase() === normalized);
-      if (!user) {
-        return { ok: false, error: 'Aucun compte trouvé avec cet e-mail.' };
+      if (!normalized || !password) return { ok: false, error: 'Veuillez saisir vos identifiants.' };
+      let user: User | undefined;
+      if (supabase) {
+        const { data, error } = await supabase.auth.signInWithPassword({ email: normalized, password });
+        if (error || !data.user) return { ok: false, error: 'Connexion impossible. Vérifiez vos identifiants.' };
+        const profile = await supabase.from('app_users').select('*').eq('auth_user_id', data.user.id).maybeSingle();
+        if (profile.error || !profile.data) {
+          await supabase.auth.signOut();
+          return { ok: false, error: 'Profil introuvable. Contactez l’administration.' };
+        }
+        user = mapUserRow(profile.data);
+      } else {
+        user = state.users.find((u) => u.email.toLowerCase() === normalized);
+        if (password !== 'demo1234') return { ok: false, error: 'Le mot de passe de démonstration est demo1234.' };
+      }
+      if (!user) return { ok: false, error: 'Aucun compte trouvé avec cet e-mail.' };
+      if (role && user.role !== role) {
+        if (supabase) await supabase.auth.signOut();
+        return { ok: false, error: 'Ce compte ne possède pas le rôle sélectionné.' };
       }
       if (user.isSuspended) {
-        return { ok: false, error: 'Ce compte est actuellement suspendu par l’administration.' };
+        if (supabase) await supabase.auth.signOut();
+        return { ok: false, error: 'Ce compte est suspendu.' };
       }
-      persist((prev) => ({ ...prev, currentUserId: user.id }));
-      return { ok: true };
+      const signedIn = user;
+      persist((prev) => ({ ...prev, users: [...prev.users.filter((u) => u.id !== signedIn.id), signedIn], currentUserId: signedIn.id }));
+      if (supabase) void hydrateFromRemote().catch(() => {});
+      return { ok: true, role: signedIn.role };
     },
-    [state.users, persist]
+    [state.users, persist, hydrateFromRemote]
   );
 
   const loginAsDemoRole = useCallback(
     (role: UserRole) => {
+      if (supabase) return;
       const found = state.users.find((u) => u.role === role && !u.isSuspended);
       if (found) {
         persist((prev) => ({ ...prev, currentUserId: found.id }));
@@ -405,7 +441,47 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const registerUser = useCallback(
-    (input: { name: string; email: string; phone: string; role: UserRole; companyName?: string }) => {
+    async (input: { name: string; email: string; phone: string; role: UserRole; companyName?: string; password: string }): Promise<User> => {
+      if (supabase) {
+        const { data, error } = await supabase.auth.signUp({
+          email: input.email.trim().toLowerCase(), password: input.password,
+          options: {
+            emailRedirectTo: Linking.createURL('auth/recovery'),
+            data: { name: input.name.trim(), phone: input.phone.trim(), role: input.role === 'driver' ? 'driver' : 'client' },
+          },
+        });
+        if (error) throw new Error(error.message);
+        if (!data.user) throw new Error('Account creation failed. Please try again.');
+        // Supabase withholds the session when email confirmation is enabled.
+        // Let the registration flow continue; confirmation is configured in Supabase Auth.
+        if (!data.session) {
+          const user: User = {
+            id: data.user.id,
+            name: input.name.trim(),
+            email: input.email.trim().toLowerCase(),
+            phone: input.phone.trim(),
+            phoneVerified: false,
+            role: input.role,
+            avatarInitials: input.name.trim().split(/\\s+/).map((part) => part[0] ?? '').join('').toUpperCase().slice(0, 2) || 'TR',
+            loyaltyPoints: 50,
+            isSuspended: false,
+            createdAt: data.user.created_at ?? new Date().toISOString(),
+          };
+          persist((prev) => ({ ...prev, users: [...prev.users.filter((u) => u.id !== user.id), user], currentUserId: user.id }));
+          return user;
+        }
+        const profile = await supabase.from('app_users').select('*').eq('auth_user_id', data.user.id).single();
+        if (profile.error || !profile.data) {
+          await supabase.auth.signOut();
+          throw new Error('Profil indisponible. Vérifiez la configuration Supabase.');
+        }
+        const user = mapUserRow(profile.data);
+        persist((prev) => ({ ...prev, users: [...prev.users.filter((u) => u.id !== user.id), user], currentUserId: user.id }));
+        return user;
+      }
+      if (state.users.some((u) => u.email.toLowerCase() === input.email.trim().toLowerCase())) {
+        throw new Error('Cette adresse e-mail est déjà utilisée.');
+      }
       const initials = input.name
         .split(' ')
         .map((p) => p[0])
@@ -500,10 +576,11 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       return newUser;
     },
-    [persist]
+    [persist, state.users]
   );
 
   const logout = useCallback(() => {
+    if (supabase) void supabase.auth.signOut();
     persist((prev) => ({ ...prev, currentUserId: null }));
   }, [persist]);
 
@@ -594,7 +671,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         driverId: assignedDriver?.id,
         driverName: assignedDriver?.name,
         vehicleId: assignedVehicle?.id ?? input.vehicleId,
-        driverCurrentCoord: assignedDriver?.location ?? input.originCoord,
+        driverCurrentCoord: undefined,
         quoteOffers: [],
         proofOfDelivery: {
           otpCode: otp,
@@ -702,7 +779,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             status,
             driverId: drv ? drv.id : b.driverId,
             driverName: drv ? drv.name : b.driverName,
-            driverCurrentCoord: drv ? drv.location : b.driverCurrentCoord ?? b.originCoord,
+            driverCurrentCoord: b.driverCurrentCoord,
             updatedAt: now,
           };
         }),
@@ -710,7 +787,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }));
 
       if (target) {
-        const nextCoord = drv ? drv.location : target.driverCurrentCoord ?? target.originCoord;
+        const nextCoord = target.driverCurrentCoord;
         runSupabaseTask('updateBookingStatus', () =>
           supabase!
             .from('bookings')
@@ -718,7 +795,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               status,
               driver_id: drv ? drv.id : target.driverId ?? null,
               driver_name: drv ? drv.name : target.driverName ?? null,
-              driver_current_coord: nextCoord as unknown as Json,
+              driver_current_coord: nextCoord ? nextCoord as unknown as Json : null,
               updated_at: now,
             })
             .eq('id', bookingId)
@@ -807,7 +884,6 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const now = new Date().toISOString();
       const targetBooking = state.bookings.find((b) => b.id === bookingId);
       const chosen = targetBooking?.quoteOffers.find((q) => q.id === quoteId);
-      const drv = chosen ? state.drivers.find((d) => d.id === chosen.driverId) : undefined;
 
       persist((prev) => ({
         ...prev,
@@ -815,13 +891,12 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (b.id !== bookingId) return b;
           const qChosen = b.quoteOffers.find((q) => q.id === quoteId);
           if (!qChosen) return b;
-          const qDrv = prev.drivers.find((d) => d.id === qChosen.driverId);
           return {
             ...b,
             status: 'acceptee',
             driverId: qChosen.driverId,
             driverName: qChosen.driverName,
-            driverCurrentCoord: qDrv?.location ?? b.originCoord,
+            driverCurrentCoord: b.driverCurrentCoord,
             priceBreakdown: {
               ...b.priceBreakdown,
               totalMad: qChosen.proposedPriceMad,
@@ -842,7 +917,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           totalMad: chosen.proposedPriceMad,
           commissionMad: Math.round(chosen.proposedPriceMad * 0.16),
         };
-        const nextCoord = drv?.location ?? targetBooking.originCoord;
+        const nextCoord = targetBooking.driverCurrentCoord;
         (async () => {
           await runSupabaseTask('acceptQuoteBooking', () =>
             supabase!
@@ -851,7 +926,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
                 status: 'acceptee',
                 driver_id: chosen.driverId,
                 driver_name: chosen.driverName,
-                driver_current_coord: nextCoord as unknown as Json,
+                driver_current_coord: nextCoord ? nextCoord as unknown as Json : null,
                 price_breakdown: nextPriceBreakdown as unknown as NonNullable<Json>,
                 updated_at: now,
               })
@@ -870,7 +945,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         })();
       }
     },
-    [state.bookings, state.drivers, persist]
+    [state.bookings, persist]
   );
 
   const assignDriverToBooking = useCallback(
@@ -929,7 +1004,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             ? {
                 ...b,
                 status: 'terminee',
-                driverCurrentCoord: b.destinationCoord,
+                driverCurrentCoord: b.driverCurrentCoord,
                 proofOfDelivery: nextProof,
                 updatedAt: now,
               }
@@ -953,7 +1028,6 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             .from('bookings')
             .update({
               status: 'terminee',
-              driver_current_coord: booking.destinationCoord as unknown as Json,
               proof_of_delivery: nextProof as unknown as NonNullable<Json>,
               updated_at: now,
             })
@@ -1502,6 +1576,7 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     currentCompany,
     unreadNotificationsCount,
     refreshData,
+    publishDriverLocation,
     loginWithEmail,
     loginAsDemoRole,
     registerUser,

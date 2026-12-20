@@ -5,6 +5,7 @@ import React, { useEffect } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAppStore } from '@/store/AppStoreContext';
+import { isSupabaseConfigured } from '@/lib/supabase';
 import { COLORS, RADIUS } from '@/theme/tokens';
 import { UserRole } from '@/types/models';
 
@@ -58,6 +59,7 @@ export default function SplashScreen() {
           <ActivityIndicator size="large" color="#FFF" />
         ) : (
           <View style={styles.actionsCard}>
+            {!isSupabaseConfigured && <>
             <Text style={styles.cardTitle}>Accès rapide par acteur</Text>
             <Text style={styles.cardSub}>
               Testez immédiatement les 4 interfaces du cahier des charges
@@ -89,6 +91,7 @@ export default function SplashScreen() {
               </Pressable>
             </View>
 
+            </>}
             <Pressable style={styles.primaryBtn} onPress={() => router.push('/auth/login')}>
               <Text style={styles.primaryBtnText}>Se connecter avec identifiants</Text>
               <Ionicons name="arrow-forward" size={18} color="#FFF" />

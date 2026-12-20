@@ -2,7 +2,7 @@ import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import React from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { AppStoreProvider } from '@/store/AppStoreContext';
+import { AppStoreProvider, useAppStore } from '@/store/AppStoreContext';
 import { COLORS } from '@/theme/tokens';
 
 export default function RootLayout() {
@@ -10,6 +10,16 @@ export default function RootLayout() {
     <SafeAreaProvider>
       <AppStoreProvider>
         <StatusBar style="dark" />
+        <AppNavigation />
+      </AppStoreProvider>
+    </SafeAreaProvider>
+  );
+}
+
+function AppNavigation() {
+  const { currentUser, isHydrated } = useAppStore();
+  const role = isHydrated && !currentUser?.isSuspended ? currentUser?.role : undefined;
+  return (
         <Stack
           screenOptions={{
             headerShown: false,
@@ -19,9 +29,11 @@ export default function RootLayout() {
           <Stack.Screen name="index" />
           <Stack.Screen name="auth/login" />
           <Stack.Screen name="auth/register" />
-          <Stack.Screen name="(client)" />
-          <Stack.Screen name="(driver)" />
-          <Stack.Screen name="(admin)" />
+          <Stack.Screen name="auth/recovery" />
+          <Stack.Protected guard={role === 'client'}><Stack.Screen name="(client)" /></Stack.Protected>
+          <Stack.Protected guard={role === 'driver'}><Stack.Screen name="(driver)" /></Stack.Protected>
+          <Stack.Protected guard={role === 'admin' || role === 'logistics'}><Stack.Screen name="(admin)" /></Stack.Protected>
+          <Stack.Protected guard={Boolean(role)}>
           <Stack.Screen
             name="booking/[id]"
             options={{
@@ -40,8 +52,7 @@ export default function RootLayout() {
               headerStyle: { backgroundColor: COLORS.surface },
             }}
           />
+          </Stack.Protected>
         </Stack>
-      </AppStoreProvider>
-    </SafeAreaProvider>
   );
 }
